@@ -136,9 +136,14 @@ async function sendReq(target, text){
 /* ---------- realtime session ---------- */
 let pc = null, dc = null, mic = null, wake = null, timer = null;
 let startedAt = 0, lastActivity = 0, lastUserSpeech = 0, pending = null, model = "";
-let usage = null, transcript = [], sent = {}, sessionNonce = "", lastUserText = { at: 0, text: "" };
-const YES = /(응|네|예|그래|맞아|맞습니다|맞아요|좋아|좋습니다|진행|넘겨|보내|해\s*줘|해\s*주세요|오케이|ok|okay|yes)/i;
-const NO = /(아니|아냐|잠깐|취소|틀렸|틀려|다시|말고|하지\s*마|no\b)/i;
+let usage = null, transcript = [], sent = {}, sessionNonce = "", lastUserText = { at: 0, text: "", started: 0 }, speechStarts = new Map();   // 발화 번호(item_id) → 말하기 시작한 시각
+// 승낙은 '말 전체'가 짧은 승낙 표현일 때만 인정한다. 그 밖의 말은 모두 승낙이 아니다.
+const APPROVE = /^(네|예|응|어|그래|그래요|맞아|맞아요|맞습니다|좋아|좋아요|좋습니다|오케이|ok|okay|yes){0,3}(그렇게|그대로)?(진행|진행해|진행해줘|진행해주세요|넘겨|넘겨줘|넘겨주세요|보내|보내줘|보내주세요|해|해줘|해주세요)?$/i;
+const DENY = /(아니|아냐|안돼|안되|잠깐|취소|틀렸|틀려|다시|말고|하지마|그만|멈춰|멈추|no)/i;
+function isApproval(t){
+  const k = String(t || "").replace(/[\s.,!?~…"'“”]/g, "");
+  return k.length > 0 && k.length <= 24 && !DENY.test(k) && APPROVE.test(k);
+}
 const IDLE_MS = 120000, MAX_MS = 55 * 60000, CONFIRM_MS = 120000;
 function resetUsage(){ usage = { audio_in: 0, audio_in_cached: 0, audio_out: 0, text_in: 0, text_in_cached: 0, text_out: 0 }; }
 function addUsage(u){
@@ -155,6 +160,12 @@ function tick(){
   $("meta").textContent = "대화 " + Math.floor(sec / 60) + "분 " + (sec % 60) + "초";
   if (now - lastActivity > IDLE_MS) stop("2분 동안 말이 없어 끊었습니다");
   else if (now - startedAt > MAX_MS) stop("대화가 55분을 넘어 끊었습니다");
+}
+function readBackHeard(spoken, text){
+  // 음성 AI 가 한 말에 지시 글의 앞부분(글자·숫자만 놓고 12자, 짧으면 전부)이 들어 있는가
+  const norm = t => String(t || "").replace(/[^0-9A-Za-z가-힣]/g, "");
+  const want = norm(text).slice(0, 12);
+  return want.length >= 2 && norm(spoken).includes(want);
 }
 function dcSend(o){ if (dc && dc.readyState === "open") dc.send(JSON.stringify(o)); }
 function toolReply(call_id, out){
@@ -179,7 +190,8 @@ async function handleTool(name, call_id, argText){
     if (name === "propose_instruction"){
       const target = String(a.target || "").trim().slice(0, 60), text = String(a.text || "").trim().slice(0, 1000);
       if (!text) return toolReply(call_id, { error: "지시 내용이 비어 있습니다" });
-      pending = { id: hex(crypto.getRandomValues(new Uint8Array(4))), target, text, at: Date.now(), armedAt: 0 };   // armedAt: 되묻는 말이 끝난 시각
+      pending = { id: hex(crypto.getRandomValues(new Uint8Array(4))), target, text, at: Date.now(), armedAt: 0, repliedAt: 0 };   // armedAt: 되묻는 말이 끝난 시각
+      setTimeout(() => { if (pending && !pending.repliedAt) pending.repliedAt = Date.now(); }, 0);
       say("s", "확인 대기: " + (target || "(터미널 자동 선택)") + " ← " + text);
       return toolReply(call_id, { proposal_id: pending.id, read_back: (target ? target + " 터미널" : "알맞은 터미널") + "에 \"" + text + "\"라고 넘기겠습니다. 맞습니까?",
                                   rule: "이 문장으로 되묻고, 박사님이 승낙한 뒤에만 confirm_instruction 을 부르세요." });
@@ -188,11 +200,12 @@ async function handleTool(name, call_id, argText){
       const p = pending, now = Date.now();
       if (!p || p.id !== String(a.proposal_id || "")) return toolReply(call_id, { error: "준비된 지시가 없습니다. propose_instruction 부터 다시 하세요." });
       if (now - p.at > CONFIRM_MS){ pending = null; return toolReply(call_id, { error: "확인이 2분을 넘었습니다. 다시 준비하세요." }); }
-      if (!p.armedAt) return toolReply(call_id, { error: "아직 되묻지 않았습니다. read_back 문장으로 먼저 되묻고 답을 기다리세요." });
-      for (let k = 0; k < 8 && !(lastUserText.at > p.armedAt); k++) await sleep(500);   // 받아쓰기가 조금 늦게 올 수 있다
-      if (!(lastUserText.at > p.armedAt)) return toolReply(call_id, { error: "되물은 뒤 박사님의 답을 아직 듣지 못했습니다. 답을 기다리세요." });
+      if (!p.armedAt) return toolReply(call_id, { error: "아직 되묻지 않았습니다. read_back 문장 그대로 먼저 되묻고 답을 기다리세요." });
+      const answered = () => lastUserText.at > p.armedAt && lastUserText.started > p.armedAt;   // 되묻는 말이 끝난 뒤에 '시작한' 말만 답으로 본다
+      for (let k = 0; k < 8 && !answered(); k++) await sleep(500);   // 받아쓰기가 조금 늦게 올 수 있다
+      if (!answered()) return toolReply(call_id, { error: "되물은 뒤 박사님의 답을 아직 듣지 못했습니다. 답을 기다리세요." });
       if (pending !== p) return toolReply(call_id, { error: "그 사이 지시가 바뀌었습니다. 다시 준비하세요." });
-      if (NO.test(lastUserText.text) || !YES.test(lastUserText.text)){
+      if (!isApproval(lastUserText.text)){
         pending = null;
         return toolReply(call_id, { error: "박사님의 답이 분명한 승낙이 아닙니다. 넘기지 않았습니다. 필요하면 내용을 고쳐 다시 준비하세요.", heard: lastUserText.text.slice(0, 80) });
       }
@@ -211,13 +224,17 @@ async function handleTool(name, call_id, argText){
 function onEvent(ev){
   let m; try { m = JSON.parse(ev.data); } catch(e){ return; }
   switch (m.type){
-    case "input_audio_buffer.speech_started": lastUserSpeech = lastActivity = Date.now(); setState("듣는 중…"); break;
+    case "input_audio_buffer.speech_started":
+      lastUserSpeech = lastActivity = Date.now(); setState("듣는 중…");
+      if (m.item_id){ speechStarts.set(m.item_id, Date.now()); if (speechStarts.size > 50) speechStarts.delete(speechStarts.keys().next().value); }
+      break;
     case "input_audio_buffer.speech_stopped": setState("생각하는 중…"); break;
     case "conversation.item.input_audio_transcription.completed":
-      if (m.transcript){ lastUserText = { at: Date.now(), text: m.transcript.trim() }; say("u", "나: " + m.transcript.trim()); transcript.push("**사용자:** " + m.transcript.trim()); } break;
+      if (m.transcript){ lastUserText = { at: Date.now(), text: m.transcript.trim(), started: speechStarts.get(m.item_id) || 0 }; say("u", "나: " + m.transcript.trim()); transcript.push("**사용자:** " + m.transcript.trim()); } break;
     case "response.output_audio_transcript.done":
       if (m.transcript){ say("a", "비서실장: " + m.transcript.trim()); transcript.push("**Assistant:** " + m.transcript.trim()); }
-      if (pending && !pending.armedAt) pending.armedAt = Date.now();   // 되묻는 말이 끝났다: 이 뒤의 답만 승낙으로 본다
+      // 되묻는 말이 끝났을 때만 '답을 기다리는 상태'가 된다: 지시를 준비해 돌려준 뒤의 말이고, 그 말에 지시 글이 들어 있어야 한다
+      if (pending && !pending.armedAt && pending.repliedAt && m.transcript && readBackHeard(m.transcript, pending.text)) pending.armedAt = Date.now();
       lastActivity = Date.now(); setState("말씀하세요"); break;
     case "response.function_call_arguments.done": lastActivity = Date.now(); handleTool(m.name, m.call_id, m.arguments); break;
     case "response.done": addUsage(m.response && m.response.usage); break;
@@ -248,7 +265,7 @@ async function start(){
     const r = await fetch("https://api.openai.com/v1/realtime/calls", { method: "POST", body: offer.sdp, headers: { Authorization: "Bearer " + s.client_secret, "Content-Type": "application/sdp" } });
     if (!r.ok) throw new Error("음성 서비스 연결 실패 " + r.status);
     await pc.setRemoteDescription({ type: "answer", sdp: await r.text() });
-    resetUsage(); transcript = []; pending = null; startedAt = lastActivity = Date.now(); lastUserSpeech = 0; lastUserText = { at: 0, text: "" };
+    resetUsage(); transcript = []; pending = null; startedAt = lastActivity = Date.now(); lastUserSpeech = 0; speechStarts.clear(); lastUserText = { at: 0, text: "", started: 0 };
     try { wake = await navigator.wakeLock.request("screen"); } catch(e){}
     timer = setInterval(tick, 1000);
     $("talk").textContent = "대화 끝내기"; $("talk").classList.add("on"); $("talk").disabled = false;
