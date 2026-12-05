@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<title>비서실장 음성</title>
+<style>
+:root{--bg:#f6f5f2;--card:#ffffff;--ink:#1c1b19;--sub:#6b6862;--line:#dedbd4;--go:#1f6f54;--stop:#a33a2b;--warn:#8a5a00}
+@media (prefers-color-scheme:dark){:root{--bg:#141413;--card:#1f1e1c;--ink:#f0eee9;--sub:#a29e96;--line:#34322e;--go:#3fa37f;--stop:#d0604e;--warn:#d9a441}}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Noto Sans KR",sans-serif}
+main{max-width:640px;margin:0 auto;padding:16px 16px calc(24px + env(safe-area-inset-bottom))}
+h1{font-size:18px;margin:4px 0 12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:0 0 12px}
+label{display:block;font-size:13px;color:var(--sub);margin:10px 0 4px}
+input{width:100%;padding:11px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink);font-size:15px}
+button{font:inherit;border:0;border-radius:12px;padding:12px 14px;background:var(--line);color:var(--ink)}
+button.primary{background:var(--go);color:#fff}
+#talk{width:100%;padding:26px 14px;font-size:22px;font-weight:700;background:var(--go);color:#fff;border-radius:18px}
+#talk.on{background:var(--stop)}
+#talk:disabled{opacity:.55}
+#state{font-size:15px;margin:10px 2px 0;min-height:24px}
+#meta{font-size:13px;color:var(--sub);margin:2px 2px 0;font-variant-numeric:tabular-nums}
+#log{max-height:46vh;overflow:auto;font-size:15px}
+#log p{margin:0 0 8px;overflow-wrap:anywhere}
+#log .u{color:var(--ink)}
+#log .a{color:var(--sub)}
+#log .s{color:var(--warn);font-size:13px}
+.row{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+.hint{font-size:13px;color:var(--sub);margin:6px 0 0}
+details summary{cursor:pointer;color:var(--sub);font-size:14px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>비서실장 음성</h1>
+
+<section class="card" id="setup" hidden>
+  <strong>처음 한 번만 연결합니다</strong>
+  <label for="appkey">1. Dropbox 앱 키</label>
+  <input id="appkey" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <div class="row"><button id="dbxOpen">Dropbox 승인 창 열기</button></div>
+  <label for="dbxcode">2. Dropbox 가 보여 준 코드</label>
+  <input id="dbxcode" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <label for="hkey">3. Main 의 서명 열쇠 (show-key 로 본 64자)</label>
+  <input id="hkey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <div class="row"><button class="primary" id="save">저장하고 연결 확인</button></div>
+  <p class="hint" id="setupMsg"></p>
+</section>
+
+<section id="app" hidden>
+  <button id="talk">대화 시작</button>
+  <p id="state">준비됨</p>
+  <p id="meta"></p>
+  <div class="card"><div id="log" aria-live="polite"></div></div>
+  <details>
+    <summary>설정</summary>
+    <div class="row">
+      <button id="check">연결 확인</button>
+      <button id="forget">이 휴대폰의 열쇠 지우기</button>
+    </div>
+    <p class="hint">열쇠는 이 휴대폰의 이 화면에만 저장됩니다. OpenAI 키는 휴대폰에 없습니다.</p>
+  </details>
+</section>
+</main>
+<audio id="out" autoplay playsinline></audio>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const LS = { get(k){ try { return localStorage.getItem(k) || ""; } catch(e){ return ""; } },
+             set(k,v){ try { localStorage.setItem(k, v); } catch(e){} },
+             del(k){ try { localStorage.removeItem(k); } catch(e){} } };
+const enc = new TextEncoder();
+const hex = buf => Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2,"0")).join("");
+const unhex = s => new Uint8Array(s.match(/.{2}/g).map(h => parseInt(h,16)));
+const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+const sha256hex = async s => hex(await crypto.subtle.digest("SHA-256", enc.encode(s)));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function say(cls, text){ const p = document.createElement("p"); p.className = cls; p.textContent = text; $("log").appendChild(p); $("log").scrollTop = $("log").scrollHeight; }
+function setState(t){ $("state").textContent = t; }
+
+/* ---------- Dropbox (App folder) ---------- */
+let dbxTok = { value: "", until: 0 };
+async function dbxToken(){
+  if (dbxTok.value && Date.now() < dbxTok.until) return dbxTok.value;
+  const body = new URLSearchParams({ grant_type: "refresh_token", refresh_token: LS.get("dbx_refresh"), client_id: LS.get("dbx_app_key") });
+  const r = await fetch("https://api.dropboxapi.com/oauth2/token", { method: "POST", body });
+  if (!r.ok) throw new Error("dropbox_auth_" + r.status);
+  const d = await r.json();
+  dbxTok = { value: d.access_token, until: Date.now() + (Math.max(600, d.expires_in || 3600) - 300) * 1000 };
+  return dbxTok.value;
+}
+function dbxUrl(op, arg, tok){
+  return "https://content.dropboxapi.com/2/files/" + op + "?authorization=" + encodeURIComponent("Bearer " + tok) +
+         "&arg=" + encodeURIComponent(JSON.stringify(arg)) + "&reject_cors_preflight=true";
+}
+const CORS_CT = { "Content-Type": "text/plain; charset=dropbox-cors-hack" };
+async function dbxUpload(path, text){
+  const tok = await dbxToken();
+  const r = await fetch(dbxUrl("upload", { path, mode: "add", autorename: false, mute: true }, tok), { method: "POST", headers: CORS_CT, body: text });
+  if (!r.ok) throw new Error("dropbox_upload_" + r.status);
+}
+async function dbxDownload(path){
+  const tok = await dbxToken();
+  const r = await fetch(dbxUrl("download", { path }, tok), { method: "POST", headers: CORS_CT });
+  if (r.status === 409) return null;
+  if (!r.ok) throw new Error("dropbox_download_" + r.status);
+  return await r.text();
+}
+async function waitFile(path, ms){
+  const end = Date.now() + ms;
+  while (Date.now() < end){
+    const t = await dbxDownload(path).catch(() => null);
+    if (t !== null) return t;
+    await sleep(900);
+  }
+  return null;
+}
+
+/* ---------- signed requests to Main ---------- */
+async function sendReq(target, text){
+  const key = await crypto.subtle.importKey("raw", unhex(LS.get("hmac_key")), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const nonce = hex(crypto.getRandomValues(new Uint8Array(8)));
+  const now = new Date();
+  const ts = now.toISOString().slice(0,19) + "Z";
+  const canon = "voicegate.v1|" + nonce + "|" + ts + "|" + await sha256hex(target) + "|" + await sha256hex(text);
+  const mac = hex(await crypto.subtle.sign("HMAC", key, enc.encode(canon)));
+  const stamp = ts.replace(/[-:]/g, "");
+  await dbxUpload("/in/req_" + stamp + "_" + nonce + ".json", JSON.stringify({ v: 1, nonce, ts, target, text, mac }));
+  return nonce;
+}
+
+/* ---------- realtime session ---------- */
+let pc = null, dc = null, mic = null, wake = null, timer = null;
+let startedAt = 0, lastActivity = 0, lastUserSpeech = 0, pending = null, model = "";
+let usage = null, transcript = [], sent = {}, sessionNonce = "", lastUserText = { at: 0, text: "" };
+const YES = /(응|네|예|그래|맞아|맞습니다|맞아요|좋아|좋습니다|진행|넘겨|보내|해\s*줘|해\s*주세요|오케이|ok|okay|yes)/i;
+const NO = /(아니|아냐|잠깐|취소|틀렸|틀려|다시|말고|하지\s*마|no\b)/i;
+const IDLE_MS = 120000, MAX_MS = 55 * 60000, CONFIRM_MS = 120000;
+function resetUsage(){ usage = { audio_in: 0, audio_in_cached: 0, audio_out: 0, text_in: 0, text_in_cached: 0, text_out: 0 }; }
+function addUsage(u){
+  if (!u) return;
+  const i = u.input_token_details || {}, c = i.cached_tokens_details || {}, o = u.output_token_details || {};
+  const ca = c.audio_tokens || 0, ct = c.text_tokens || 0;
+  usage.audio_in += Math.max(0, (i.audio_tokens || 0) - ca); usage.audio_in_cached += ca;
+  usage.text_in += Math.max(0, (i.text_tokens || 0) - ct); usage.text_in_cached += ct;
+  usage.audio_out += o.audio_tokens || 0; usage.text_out += o.text_tokens || 0;
+}
+function tick(){
+  const now = Date.now();
+  const sec = Math.floor((now - startedAt) / 1000);
+  $("meta").textContent = "대화 " + Math.floor(sec / 60) + "분 " + (sec % 60) + "초";
+  if (now - lastActivity > IDLE_MS) stop("2분 동안 말이 없어 끊었습니다");
+  else if (now - startedAt > MAX_MS) stop("대화가 55분을 넘어 끊었습니다");
+}
+function dcSend(o){ if (dc && dc.readyState === "open") dc.send(JSON.stringify(o)); }
+function toolReply(call_id, out){
+  dcSend({ type: "conversation.item.create", item: { type: "function_call_output", call_id, output: JSON.stringify(out) } });
+  dcSend({ type: "response.create" });
+}
+async function handleTool(name, call_id, argText){
+  let a = {};
+  try { a = JSON.parse(argText || "{}"); } catch(e){}
+  try {
+    if (name === "get_status"){
+      const t = await dbxDownload("/out/now.md");
+      return toolReply(call_id, t === null ? { error: "상태 파일을 읽지 못했습니다" } : { status: t.slice(0, 6000) });
+    }
+    if (name === "get_items"){
+      const t = await dbxDownload("/out/state.json");
+      let items = [];
+      try { items = (JSON.parse(t || "{}").items || []).slice(-12); } catch(e){}
+      items.forEach(it => { if (sent[it.id]) it.my_instruction = sent[it.id]; });
+      return toolReply(call_id, { items, note: "stage: assigned=배정됨, delivered=터미널에 입력됨, started=시작, done=완료, hold=보류, reject=반려, unassigned=맞는 터미널 없음" });
+    }
+    if (name === "propose_instruction"){
+      const target = String(a.target || "").trim().slice(0, 60), text = String(a.text || "").trim().slice(0, 1000);
+      if (!text) return toolReply(call_id, { error: "지시 내용이 비어 있습니다" });
+      pending = { id: hex(crypto.getRandomValues(new Uint8Array(4))), target, text, at: Date.now(), armedAt: 0 };   // armedAt: 되묻는 말이 끝난 시각
+      say("s", "확인 대기: " + (target || "(터미널 자동 선택)") + " ← " + text);
+      return toolReply(call_id, { proposal_id: pending.id, read_back: (target ? target + " 터미널" : "알맞은 터미널") + "에 \"" + text + "\"라고 넘기겠습니다. 맞습니까?",
+                                  rule: "이 문장으로 되묻고, 박사님이 승낙한 뒤에만 confirm_instruction 을 부르세요." });
+    }
+    if (name === "confirm_instruction"){
+      const p = pending, now = Date.now();
+      if (!p || p.id !== String(a.proposal_id || "")) return toolReply(call_id, { error: "준비된 지시가 없습니다. propose_instruction 부터 다시 하세요." });
+      if (now - p.at > CONFIRM_MS){ pending = null; return toolReply(call_id, { error: "확인이 2분을 넘었습니다. 다시 준비하세요." }); }
+      if (!p.armedAt) return toolReply(call_id, { error: "아직 되묻지 않았습니다. read_back 문장으로 먼저 되묻고 답을 기다리세요." });
+      for (let k = 0; k < 8 && !(lastUserText.at > p.armedAt); k++) await sleep(500);   // 받아쓰기가 조금 늦게 올 수 있다
+      if (!(lastUserText.at > p.armedAt)) return toolReply(call_id, { error: "되물은 뒤 박사님의 답을 아직 듣지 못했습니다. 답을 기다리세요." });
+      if (pending !== p) return toolReply(call_id, { error: "그 사이 지시가 바뀌었습니다. 다시 준비하세요." });
+      if (NO.test(lastUserText.text) || !YES.test(lastUserText.text)){
+        pending = null;
+        return toolReply(call_id, { error: "박사님의 답이 분명한 승낙이 아닙니다. 넘기지 않았습니다. 필요하면 내용을 고쳐 다시 준비하세요.", heard: lastUserText.text.slice(0, 80) });
+      }
+      pending = null;
+      const nonce = await sendReq(p.target, p.text);
+      const ackText = await waitFile("/out/ack_" + nonce + ".json", 20000);
+      let ack = null;
+      try { ack = JSON.parse(ackText || "null"); } catch(e){}
+      if (ack && ack.result === "accepted"){ sent[ack.id] = p.text; say("s", "넘김: " + ack.id); return toolReply(call_id, { result: "넘겼습니다", id: ack.id }); }
+      if (ack) return toolReply(call_id, { error: "Main 이 받지 않았습니다", reason: ack.reason || "" });
+      return toolReply(call_id, { result: "보냈지만 접수 확인이 아직 없습니다. Main PC 가 꺼져 있거나 동기화가 늦을 수 있습니다." });
+    }
+    toolReply(call_id, { error: "없는 도구" });
+  } catch(e){ toolReply(call_id, { error: "처리 중 오류: " + (e && e.message || "알 수 없음") }); }
+}
+function onEvent(ev){
+  let m; try { m = JSON.parse(ev.data); } catch(e){ return; }
+  switch (m.type){
+    case "input_audio_buffer.speech_started": lastUserSpeech = lastActivity = Date.now(); setState("듣는 중…"); break;
+    case "input_audio_buffer.speech_stopped": setState("생각하는 중…"); break;
+    case "conversation.item.input_audio_transcription.completed":
+      if (m.transcript){ lastUserText = { at: Date.now(), text: m.transcript.trim() }; say("u", "나: " + m.transcript.trim()); transcript.push("**사용자:** " + m.transcript.trim()); } break;
+    case "response.output_audio_transcript.done":
+      if (m.transcript){ say("a", "비서실장: " + m.transcript.trim()); transcript.push("**Assistant:** " + m.transcript.trim()); }
+      if (pending && !pending.armedAt) pending.armedAt = Date.now();   // 되묻는 말이 끝났다: 이 뒤의 답만 승낙으로 본다
+      lastActivity = Date.now(); setState("말씀하세요"); break;
+    case "response.function_call_arguments.done": lastActivity = Date.now(); handleTool(m.name, m.call_id, m.arguments); break;
+    case "response.done": addUsage(m.response && m.response.usage); break;
+    case "error": say("s", "오류: " + ((m.error && m.error.message) || "알 수 없음")); break;
+  }
+}
+async function start(){
+  $("talk").disabled = true; setState("마이크 여는 중…");
+  try {
+    mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    setState("Main 에 대화 시작을 알리는 중…");
+    const nonce = await sendReq("@session", "start");
+    const t = await waitFile("/out/session_" + nonce + ".json", 30000);
+    if (t === null) throw new Error("Main PC 가 응답하지 않습니다(꺼짐·로그오프·동기화 지연)");
+    const s = JSON.parse(t);
+    if (s.result === "refused") throw new Error("이번 달 사용 상한($" + s.cap_usd + ")에 닿았습니다");
+    if (s.result !== "ok") throw new Error("대화를 시작하지 못했습니다: " + (s.reason || ""));
+    model = s.model || ""; sessionNonce = nonce;
+    setState("연결하는 중…");
+    pc = new RTCPeerConnection();
+    pc.ontrack = e => { $("out").srcObject = e.streams[0]; };
+    pc.onconnectionstatechange = () => { if (pc && ["failed","disconnected","closed"].includes(pc.connectionState) && $("talk").classList.contains("on")) stop("연결이 끊겼습니다"); };
+    mic.getTracks().forEach(tr => pc.addTrack(tr, mic));
+    dc = pc.createDataChannel("oai-events");
+    dc.onmessage = onEvent;
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    const r = await fetch("https://api.openai.com/v1/realtime/calls", { method: "POST", body: offer.sdp, headers: { Authorization: "Bearer " + s.client_secret, "Content-Type": "application/sdp" } });
+    if (!r.ok) throw new Error("음성 서비스 연결 실패 " + r.status);
+    await pc.setRemoteDescription({ type: "answer", sdp: await r.text() });
+    resetUsage(); transcript = []; pending = null; startedAt = lastActivity = Date.now(); lastUserSpeech = 0; lastUserText = { at: 0, text: "" };
+    try { wake = await navigator.wakeLock.request("screen"); } catch(e){}
+    timer = setInterval(tick, 1000);
+    $("talk").textContent = "대화 끝내기"; $("talk").classList.add("on"); $("talk").disabled = false;
+    setState("말씀하세요"); say("s", "대화 시작 · 이번 달 사용 $" + (s.spent_usd ?? 0) + " / 상한 $" + s.cap_usd);
+  } catch(e){
+    cleanup(); $("talk").disabled = false; setState("시작하지 못했습니다"); say("s", String(e && e.message || e));
+  }
+}
+function cleanup(){
+  if (timer){ clearInterval(timer); timer = null; }
+  try { if (dc) dc.close(); } catch(e){}
+  try { if (pc) pc.close(); } catch(e){}
+  try { if (mic) mic.getTracks().forEach(t => t.stop()); } catch(e){}
+  try { if (wake) wake.release(); } catch(e){}
+  pc = dc = mic = wake = null;
+  $("talk").textContent = "대화 시작"; $("talk").classList.remove("on");
+}
+async function stop(why){
+  if (!$("talk").classList.contains("on")) return;
+  const u = usage, lines = transcript.slice(), began = startedAt, mdl = model, sn = sessionNonce;
+  cleanup(); setState(why || "대화를 끝냈습니다");
+  try {
+    if (u) await sendReq("@usage", JSON.stringify(Object.assign({ model: mdl, session: sn }, u)));   // 0 이어도 보낸다(잡아 둔 금액을 풀기 위해)
+    if (lines.length){
+      const d = new Date(began), stamp = d.toISOString().slice(0,19).replace(/[-:]/g, "");
+      await dbxUpload("/transcripts/voice_" + stamp + "_" + hex(crypto.getRandomValues(new Uint8Array(3))) + ".md",
+                      "# 비서실장 음성 대화 " + d.toLocaleString("ko-KR") + "\n\n" + lines.join("\n\n") + "\n");
+    }
+  } catch(e){ say("s", "사용량·기록 올리기 실패: " + (e && e.message || "")); }
+}
+$("talk").onclick = () => { $("talk").classList.contains("on") ? stop() : start(); };
+document.addEventListener("visibilitychange", async () => { if (document.visibilityState === "visible" && pc && !wake){ try { wake = await navigator.wakeLock.request("screen"); } catch(e){} } });
+
+/* ---------- first-time setup ---------- */
+function ready(){ return LS.get("dbx_app_key") && LS.get("dbx_refresh") && /^[0-9a-f]{64}$/.test(LS.get("hmac_key")); }
+function show(){ $("setup").hidden = !!ready(); $("app").hidden = !ready(); }
+$("dbxOpen").onclick = async () => {
+  const appKey = $("appkey").value.trim();
+  if (!appKey){ $("setupMsg").textContent = "앱 키를 먼저 넣어 주세요."; return; }
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
+  const challenge = b64url(await crypto.subtle.digest("SHA-256", enc.encode(verifier)));
+  LS.set("dbx_app_key", appKey); LS.set("dbx_verifier", verifier);
+  window.open("https://www.dropbox.com/oauth2/authorize?client_id=" + encodeURIComponent(appKey) +
+              "&response_type=code&code_challenge=" + challenge + "&code_challenge_method=S256&token_access_type=offline", "_blank", "noopener");
+  $("setupMsg").textContent = "새 창에서 허용을 누른 뒤, 보이는 코드를 2번 칸에 붙여 넣으세요.";
+};
+$("save").onclick = async () => {
+  const msg = $("setupMsg"); msg.textContent = "확인하는 중…";
+  try {
+    const code = $("dbxcode").value.trim(), hk = $("hkey").value.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(hk)) throw new Error("서명 열쇠는 64자(0-9, a-f)여야 합니다.");
+    if (!LS.get("dbx_refresh")){
+      if (!code) throw new Error("Dropbox 코드를 넣어 주세요.");
+      const body = new URLSearchParams({ code, grant_type: "authorization_code", code_verifier: LS.get("dbx_verifier"), client_id: LS.get("dbx_app_key") });
+      const r = await fetch("https://api.dropboxapi.com/oauth2/token", { method: "POST", body });
+      if (!r.ok) throw new Error("Dropbox 코드가 맞지 않거나 만료됐습니다(" + r.status + "). 승인 창부터 다시 해 주세요.");
+      const d = await r.json();
+      if (!d.refresh_token) throw new Error("Dropbox 가 장기 열쇠를 주지 않았습니다.");
+      LS.set("dbx_refresh", d.refresh_token); LS.del("dbx_verifier");
+    }
+    LS.set("hmac_key", hk);
+    const t = await dbxDownload("/out/state.json");
+    msg.textContent = t === null ? "Dropbox 연결됨. Main 의 상태 파일은 아직 없습니다." : "연결 확인됨.";
+    $("hkey").value = ""; $("dbxcode").value = "";
+    show();
+  } catch(e){ msg.textContent = String(e && e.message || e); }
+};
+$("check").onclick = async () => {
+  try { const t = await dbxDownload("/out/state.json"); say("s", t === null ? "Dropbox 는 연결됐지만 Main 의 상태 파일이 없습니다." : "연결 정상. Main 상태 파일 읽음."); }
+  catch(e){ say("s", "연결 실패: " + (e && e.message || "")); }
+};
+$("forget").onclick = () => { if (confirm("이 휴대폰에 저장된 열쇠를 지웁니다. 다시 쓰려면 처음 연결을 다시 해야 합니다.")){ ["dbx_app_key","dbx_refresh","dbx_verifier","hmac_key"].forEach(LS.del); dbxTok = { value: "", until: 0 }; show(); } };
+show();
+</script>
+</body>
+</html>
